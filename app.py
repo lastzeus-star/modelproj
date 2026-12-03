@@ -59,10 +59,21 @@ def _init_session_state() -> None:
         "training_data_signature": None,
         "training_bundle": None,
         "training_reset_notice": None,
+        "uploaded_train_bytes": None,
+        "uploaded_train_name": None,
+        "train_upload_mode": "업로드 파일만 사용",
+        "train_uploader_nonce": 0,
+        "single_inputs_saved": {
+            CATEGORICAL_COLUMN: "M",
+            **{spec.column: float(spec.default_value) for spec in NUMERIC_SPECS},
+        },
         "single_prediction_result": None,
         "batch_input_signature": None,
         "batch_prediction_result": None,
         "batch_reset_notice": None,
+        "uploaded_batch_bytes": None,
+        "uploaded_batch_name": None,
+        "batch_uploader_nonce": 0,
     }
     for key, val in defaults.items():
         if key not in st.session_state:
@@ -85,7 +96,7 @@ def _reset_model_and_predictions(reason: str | None = None) -> None:
 def _render_top_bar_with_manual(screen_key: str) -> None:
     """상단 제목과 우측 상단 화면별 사용 매뉴얼·수식 팝오버를 렌더링한다."""
     manual = SCREEN_MANUALS[screen_key]
-    col_title, col_manual = st.columns([0.74, 0.26], vertical_alignment="center")
+    col_title, col_manual = st.columns([0.72, 0.28], vertical_alignment="center")
 
     with col_title:
         st.title("⚙️ 설비 고장 분류 앱")
@@ -95,7 +106,7 @@ def _render_top_bar_with_manual(screen_key: str) -> None:
         )
 
     with col_manual:
-        with st.popover("📖 사용 매뉴얼 & 수식", use_container_width=True):
+        with st.popover("📖 매뉴얼 · 수식", use_container_width=True):
             tab_guide, tab_formula = st.tabs(["현재 화면 매뉴얼", "전체 수식 정리"])
 
             with tab_guide:
@@ -154,18 +165,70 @@ def _render_sidebar_status() -> None:
         )
 
 
+def _build_template_csv(include_target: bool) -> bytes:
+    sample = {
+        "사례ID": ["NEW-001", "NEW-002"],
+        "제품유형": ["M", "L"],
+        "대기온도_K": [300.1, 302.5],
+        "공정온도_K": [310.2, 311.8],
+        "회전속도_rpm": [1520, 1410],
+        "토크_Nm": [41.5, 58.2],
+        "공구사용시간_min": [85, 190],
+    }
+    if include_target:
+        sample["고장여부"] = [0, 1]
+    return pd.DataFrame(sample).to_csv(index=False).encode("utf-8-sig")
+
+
 def _load_training_source() -> tuple[pd.DataFrame | None, str | None]:
-    source_choice = st.radio(
-        "학습 데이터 선택",
-        options=("기본 학습 파일 (data/설비_학습용.csv)", "직접 학습용 CSV 업로드"),
-        horizontal=True,
-        key="train_source_choice",
-    )
+    with st.container(border=True):
+        up_col, tpl_col = st.columns([0.76, 0.24], vertical_alignment="center")
+        with up_col:
+            uploaded = st.file_uploader(
+                "📤 신규 학습용 CSV 파일 업로드 (업로드하지 않으면 기본 데이터 `data/설비_학습용.csv` 사용)",
+                type=["csv"],
+                key=f"train_csv_uploader_{st.session_state['train_uploader_nonce']}",
+                help="필수 열 6개(제품유형, 대기온도_K, 공정온도_K, 회전속도_rpm, 토크_Nm, 공구사용시간_min)와 정답 열(고장여부: 0 또는 1)이 포함되어야 합니다.",
+            )
+        with tpl_col:
+            st.download_button(
+                "📄 학습용 양식 CSV",
+                data=_build_template_csv(include_target=True),
+                file_name="설비_학습용_양식.csv",
+                mime="text/csv",
+                use_container_width=True,
+            )
+
+        if uploaded is not None:
+            new_bytes = uploaded.getvalue()
+            if st.session_state.get("uploaded_train_bytes") != new_bytes:
+                st.session_state["uploaded_train_bytes"] = new_bytes
+                st.session_state["uploaded_train_name"] = uploaded.name
+
+        has_uploaded = st.session_state.get("uploaded_train_bytes") is not None
+        if has_uploaded:
+            info_col, mode_col, clear_col = st.columns([0.36, 0.44, 0.20], vertical_alignment="center")
+            with info_col:
+                st.success(f"업로드 파일 적용 중: **{st.session_state['uploaded_train_name']}**")
+            with mode_col:
+                st.radio(
+                    "적용 방식",
+                    options=("업로드 파일만 사용", "기본 데이터 + 업로드 파일 합쳐서 사용"),
+                    horizontal=True,
+                    key="train_upload_mode",
+                )
+            with clear_col:
+                if st.button("기본 파일로 되돌리기", use_container_width=True):
+                    st.session_state["uploaded_train_bytes"] = None
+                    st.session_state["uploaded_train_name"] = None
+                    st.session_state["train_uploader_nonce"] += 1
+                    st.rerun()
 
     raw_df: pd.DataFrame | None = None
     source_label = ""
 
-    if source_choice.startswith("기본"):
+    if not st.session_state.get("uploaded_train_bytes"):
+        st.caption("현재 학습 데이터: **기본 데이터 (`data/설비_학습용.csv`)**")
         try:
             raw_df = read_csv_path(DEFAULT_TRAIN_PATH)
             source_label = f"default:{DEFAULT_TRAIN_PATH}"
@@ -173,27 +236,32 @@ def _load_training_source() -> tuple[pd.DataFrame | None, str | None]:
             st.error(f"기본 학습 파일을 읽는 중 오류가 발생했습니다: {exc}")
             return None, None
     else:
-        uploaded = st.file_uploader(
-            "학습용 CSV 파일 업로드 (필수 열 6개 + 고장여부 포함)",
-            type=["csv"],
-            key="train_csv_uploader",
-        )
-        if uploaded is None:
-            st.info("학습용 CSV 파일을 업로드하거나 기본 학습 파일을 선택하세요.")
-            if st.session_state.get("training_data_signature") is not None:
-                st.session_state["training_data_signature"] = None
-                _reset_model_and_predictions("학습 파일이 선택되지 않아 기존 모델과 예측 결과를 초기화했습니다.")
-            return None, None
+        raw_bytes = st.session_state["uploaded_train_bytes"]
+        upload_name = st.session_state.get("uploaded_train_name") or "uploaded.csv"
+        file_hash = hashlib.sha256(raw_bytes).hexdigest()[:12]
+        mode = st.session_state.get("train_upload_mode", "업로드 파일만 사용")
         try:
-            raw_bytes = uploaded.getvalue()
-            raw_df = read_csv_bytes(raw_bytes)
-            file_hash = hashlib.sha256(raw_bytes).hexdigest()[:12]
-            source_label = f"upload:{uploaded.name}:{file_hash}"
+            uploaded_df = read_csv_bytes(raw_bytes)
         except Exception as exc:
             st.error(f"업로드한 학습 파일을 읽을 수 없습니다: {exc}")
             st.session_state["training_data_signature"] = None
             _reset_model_and_predictions("학습 파일 읽기 오류로 기존 모델과 예측 결과를 초기화했습니다.")
             return None, None
+
+        if mode == "업로드 파일만 사용":
+            raw_df = uploaded_df
+            source_label = f"upload_only:{upload_name}:{file_hash}"
+        else:
+            upload_check = validate_dataset(uploaded_df, require_target=True)
+            if not upload_check.is_valid:
+                st.error("업로드한 신규 학습 파일 검증에 실패해 기존 데이터와 병합할 수 없습니다.")
+                st.dataframe(upload_check.to_dataframe(), use_container_width=True, hide_index=True)
+                st.session_state["training_data_signature"] = None
+                _reset_model_and_predictions("유효하지 않은 학습 파일이 업로드되어 기존 모델과 예측 결과를 초기화했습니다.")
+                return None, None
+            base_df = read_csv_path(DEFAULT_TRAIN_PATH)
+            raw_df = pd.concat([base_df, uploaded_df], ignore_index=True)
+            source_label = f"merged:{DEFAULT_TRAIN_PATH}+{upload_name}:{file_hash}"
 
     validation = validate_dataset(raw_df, require_target=True)
     if not validation.is_valid or validation.cleaned_df is None:
@@ -499,16 +567,23 @@ def _render_single_screen() -> None:
         key="single_model_key",
     )
 
-    with st.form("single_prediction_form"):
+    saved_inputs: dict[str, object] = st.session_state["single_inputs_saved"]
+
+    with st.container(border=True):
         col_cat, col_hint = st.columns([0.35, 0.65])
         with col_cat:
+            ptype_key = "single_widget_product_type"
+            if ptype_key not in st.session_state:
+                st.session_state[ptype_key] = saved_inputs[CATEGORICAL_COLUMN]
             product_type = st.selectbox(
                 "제품유형 (L / M / H)",
                 options=list(VALID_PRODUCT_TYPES),
-                index=1,
+                key=ptype_key,
             )
+            saved_inputs[CATEGORICAL_COLUMN] = product_type
         with col_hint:
             st.caption(
+                "수치를 바꾼 뒤 Enter를 누르거나 아래 예측 버튼을 누르면 즉시 반영됩니다. "
                 "학습 범위를 벗어난 숫자도 입력할 수 있으며, 예측 시 '학습 범위 이탈'로 별도 경고 표시됩니다."
             )
 
@@ -520,20 +595,40 @@ def _render_single_screen() -> None:
                 if bundle is not None and spec.column in bundle.feature_bounds:
                     bmin, bmax = bundle.feature_bounds[spec.column]
                     bounds_hint = f"학습 범위: {bmin:g} ~ {bmax:g}"
-                user_inputs[spec.column] = st.number_input(
+                w_key = f"single_widget_{spec.column}"
+                if w_key not in st.session_state:
+                    st.session_state[w_key] = float(saved_inputs[spec.column])
+                val = st.number_input(
                     spec.label,
-                    value=float(spec.default_value),
                     step=float(spec.step),
+                    key=w_key,
                     help=f"{spec.help_text} ({bounds_hint})" if bounds_hint else spec.help_text,
                 )
+                saved_inputs[spec.column] = float(val)
+                user_inputs[spec.column] = float(val)
                 if bounds_hint:
                     st.caption(bounds_hint)
 
-        submitted = st.form_submit_button(
-            "🔍 단건 예측 실행",
-            type="primary",
-            disabled=not is_trained,
-        )
+        btn_col1, btn_col2 = st.columns([0.28, 0.72])
+        with btn_col1:
+            submitted = st.button(
+                "🔍 단건 예측 실행",
+                type="primary",
+                use_container_width=True,
+                disabled=not is_trained,
+                key="run_single_predict_btn",
+            )
+        with btn_col2:
+            if st.button("↩️ 입력값 기본값으로 초기화", key="reset_single_inputs_btn"):
+                st.session_state["single_inputs_saved"] = {
+                    CATEGORICAL_COLUMN: "M",
+                    **{spec.column: float(spec.default_value) for spec in NUMERIC_SPECS},
+                }
+                st.session_state["single_widget_product_type"] = "M"
+                for spec in NUMERIC_SPECS:
+                    st.session_state[f"single_widget_{spec.column}"] = float(spec.default_value)
+                st.session_state["single_prediction_result"] = None
+                st.rerun()
 
     if submitted and bundle is not None:
         val_res = validate_single_input(user_inputs)
@@ -571,7 +666,13 @@ def _render_single_screen() -> None:
             st.plotly_chart(_render_score_gauge(score, label), use_container_width=True)
         with t_col:
             st.subheader("단건 예측 결과 표")
-            st.dataframe(result_df, use_container_width=True, hide_index=True)
+            summary_view = pd.DataFrame(
+                {
+                    "항목": list(result_df.columns),
+                    "값": [str(row[col]) for col in result_df.columns],
+                }
+            )
+            st.dataframe(summary_view, use_container_width=True, hide_index=True, height=340)
             csv_bytes = result_df.to_csv(index=False).encode("utf-8-sig")
             st.download_button(
                 label="📥 단건 예측 결과 CSV 다운로드",
@@ -592,22 +693,68 @@ def _render_batch_screen() -> None:
             "먼저 '1. 학습 데이터 & 모델 학습' 화면에서 '모델 학습하기'를 실행하세요."
         )
 
+    with st.container(border=True):
+        up_col, tpl_col = st.columns([0.76, 0.24], vertical_alignment="center")
+        with up_col:
+            uploaded_pred = st.file_uploader(
+                "📤 예측할 새 CSV 파일 업로드 (업로드하지 않으면 아래 선택된 기본 파일 사용)",
+                type=["csv"],
+                key=f"batch_csv_uploader_{st.session_state['batch_uploader_nonce']}",
+                help="필수 입력 6개 열(제품유형, 대기온도_K, 공정온도_K, 회전속도_rpm, 토크_Nm, 공구사용시간_min)이 포함되어야 합니다.",
+            )
+        with tpl_col:
+            st.download_button(
+                "📄 예측용 양식 CSV",
+                data=_build_template_csv(include_target=False),
+                file_name="설비_예측용_양식.csv",
+                mime="text/csv",
+                use_container_width=True,
+            )
+
+        if uploaded_pred is not None:
+            new_pred_bytes = uploaded_pred.getvalue()
+            if st.session_state.get("uploaded_batch_bytes") != new_pred_bytes:
+                st.session_state["uploaded_batch_bytes"] = new_pred_bytes
+                st.session_state["uploaded_batch_name"] = uploaded_pred.name
+
+        if st.session_state.get("uploaded_batch_bytes") is not None:
+            b_info_col, b_clear_col = st.columns([0.75, 0.25], vertical_alignment="center")
+            with b_info_col:
+                st.success(f"업로드 예측 파일 적용 중: **{st.session_state['uploaded_batch_name']}**")
+            with b_clear_col:
+                if st.button("업로드 해제 (기본 파일 사용)", use_container_width=True):
+                    st.session_state["uploaded_batch_bytes"] = None
+                    st.session_state["uploaded_batch_name"] = None
+                    st.session_state["batch_uploader_nonce"] += 1
+                    st.rerun()
+
     pred_source = st.radio(
-        "예측용 데이터 선택",
+        "기본 제공 예측 파일 선택 (업로드 파일이 없을 때 적용)",
         options=(
             "새 데이터 예측용 (data/설비_새데이터_예측용.csv)",
             "오류 확인용 테스트 (data/설비_오류확인용.csv)",
-            "새 CSV 파일 직접 업로드",
         ),
         horizontal=True,
         key="batch_source_choice",
+        disabled=st.session_state.get("uploaded_batch_bytes") is not None,
     )
 
     raw_df: pd.DataFrame | None = None
     file_sig: str | None = None
     file_label = ""
 
-    if pred_source.startswith("새 데이터"):
+    if st.session_state.get("uploaded_batch_bytes") is not None:
+        raw_bytes = st.session_state["uploaded_batch_bytes"]
+        upload_name = st.session_state.get("uploaded_batch_name") or "uploaded_pred.csv"
+        try:
+            raw_df = read_csv_bytes(raw_bytes)
+            file_sig = f"upload_pred:{upload_name}:{hashlib.sha256(raw_bytes).hexdigest()}"
+            file_label = Path(upload_name).stem
+        except Exception as exc:
+            st.error(f"업로드한 예측 CSV를 읽을 수 없습니다: {exc}")
+            file_sig = f"upload_err:{upload_name}"
+            raw_df = None
+    elif pred_source.startswith("새 데이터"):
         try:
             raw_bytes = Path(DEFAULT_PRED_PATH).read_bytes()
             raw_df = read_csv_bytes(raw_bytes)
@@ -616,7 +763,7 @@ def _render_batch_screen() -> None:
         except Exception as exc:
             st.error(f"기본 예측 파일을 읽을 수 없습니다: {exc}")
             file_sig = "error_default_pred"
-    elif pred_source.startswith("오류 확인용"):
+    else:
         try:
             raw_bytes = Path(DEFAULT_ERROR_PATH).read_bytes()
             raw_df = read_csv_bytes(raw_bytes)
@@ -625,27 +772,6 @@ def _render_batch_screen() -> None:
         except Exception as exc:
             st.error(f"오류 확인용 파일을 읽을 수 없습니다: {exc}")
             file_sig = "error_default_err"
-    else:
-        uploaded_pred = st.file_uploader(
-            "예측할 새 CSV 파일 업로드 (필수 입력 열 6개 포함)",
-            type=["csv"],
-            key="batch_csv_uploader",
-        )
-        if uploaded_pred is None:
-            st.info("예측할 CSV 파일을 업로드하거나 위의 기본 파일을 선택하세요.")
-            if st.session_state.get("batch_input_signature") is not None:
-                st.session_state["batch_input_signature"] = None
-                st.session_state["batch_prediction_result"] = None
-            return
-        try:
-            raw_bytes = uploaded_pred.getvalue()
-            raw_df = read_csv_bytes(raw_bytes)
-            file_sig = f"upload_pred:{uploaded_pred.name}:{hashlib.sha256(raw_bytes).hexdigest()}"
-            file_label = Path(uploaded_pred.name).stem
-        except Exception as exc:
-            st.error(f"업로드한 예측 CSV를 읽을 수 없습니다: {exc}")
-            file_sig = f"upload_err:{uploaded_pred.name}"
-            raw_df = None
 
     # 예측 파일이 바뀌면 이전 일괄 예측 결과 즉시 초기화
     if st.session_state.get("batch_input_signature") != file_sig:
